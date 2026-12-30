@@ -1,5 +1,5 @@
-"""server-restore: put one app back to an earlier backup and/or version, and undo that again.
-Usage: server-restore.py <config.json> [command]. See README.md; tests in test_server_restore.py.
+"""docker-backup: put one app back to an earlier backup and/or version, and undo that again.
+Usage: docker-backup.py <config.json> [command]. See README.md; tests in test_docker_backup.py.
 
 How a restore works (nothing is changed until everything needed is downloaded and built):
   1. fetch the app's folders from the backup and the older image, and build the configuration
@@ -124,7 +124,7 @@ def pick_snapshot(wanted):
     for s in all_:
         if wanted == "latest" or s["id"].startswith(wanted) or f"{s['when']:%F}" == wanted:
             return s
-    raise Stop(f"no backup '{wanted}'. See: server-restore list")
+    raise Stop(f"no backup '{wanted}'. See: docker-backup list")
 
 
 def version_in(snapshot, app):
@@ -228,7 +228,7 @@ def lock():
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        raise Stop("another server-restore is running")
+        raise Stop("another docker-backup is running")
     return f
 
 
@@ -291,7 +291,7 @@ def critical():
 def change(app, snapshot, target, pin, why, args):
     """Restore the data (if snapshot) and/or set the version (if target)."""
     if any(m["state"] != "done" for m in entries(app)):
-        raise Stop(f"an earlier restore of {app} isn't finished. First run: server-restore revert {app}")
+        raise Stop(f"an earlier restore of {app} isn't finished. First run: docker-backup revert {app}")
     now = running(app)
     if not now:
         if target or not image_info(APPS[app]["image"]):
@@ -302,7 +302,7 @@ def change(app, snapshot, target, pin, why, args):
     while os.path.exists(os.path.join(ASIDE, id_)):
         id_ += "-2"
     d = os.path.join(ASIDE, id_)
-    m = {"id": id_, "app": app, "time": f"{datetime.datetime.now():%F %H:%M}", "why": why, "state": "preparing",
+    m = {"id": id_, "app": app, "parts": (["data"] if snapshot else []) + (["version"] if target else []), "time": f"{datetime.datetime.now():%F %H:%M}", "why": why, "state": "preparing",
          "data_from": f"{snapshot['when']:%F %H:%M}" if snapshot else None, "folders": folders(app),
          "before": now, "after": target or now, "pin_before": old_pin, "pin_after": pin if target else old_pin}
     os.makedirs(d, mode=0o700)
@@ -359,7 +359,7 @@ def change(app, snapshot, target, pin, why, args):
                 run("systemctl", "start", unit(app))
             shutil.rmtree(d)
         except BaseException as e2:
-            raise Stop(f"{e}\n\nPUTTING IT BACK ALSO FAILED: {e2}\nThe old data is in {d}/before. Try: server-restore revert {app}")
+            raise Stop(f"{e}\n\nPUTTING IT BACK ALSO FAILED: {e2}\nThe old data is in {d}/before. Try: docker-backup revert {app}")
         if isinstance(e, KeyboardInterrupt):
             raise Stop("interrupted, nothing changed")
         raise Stop(f"{e}\n\n{app} is as it was before.")
@@ -399,25 +399,32 @@ def cmd_restore(args):
     app = args.app
     preflight(app, False, args)
     now, snap, target, pin = running(app), None, None, None
-    want_data = not args.version_only and not args.image
+    if args.image and args.what not in (None, "version"):
+        raise Stop("--image is only for: restore <app> version")
+    what = args.what or ("version" if args.image else None)
+    if not what:
+        if args.yes:
+            raise Stop("say what to restore: data, version or both")
+        what = ask_what(app)
+    want_data = what != "version"
     if want_data and not in_backup(app):
-        raise Stop(f"{app}'s data isn't in the backup. Only the version can be changed: --version-only or --image.")
+        raise Stop(f"{app}'s data isn't in the backup. Only the version can be changed: restore {app} version")
     if args.image:
         if not re.fullmatch(r"[\w./:-]+@sha256:[0-9a-f]{64}", args.image):
-            raise Stop("--image must be the exact image, name@sha256:..., see: server-restore list " + app)
+            raise Stop("--image must be the exact image, name@sha256:..., see: docker-backup list " + app)
         if exact(args.image, "") != exact(APPS[app]["image"], ""):
             raise Stop(f"--image is another image than {app}'s: {APPS[app]['image']}")
         target = {"image": args.image, "exact": args.image, "version": args.image.split("@")[1][:19]}
     else:
         snap = pick_snapshot(args.backup)
-        if not args.data_only:
+        if what != "data":
             target = version_in(snap, app)
             if not target:
-                if args.version_only:
-                    raise Stop("that backup doesn't say which version ran. Use --image, see: server-restore list " + app)
+                if what == "version":
+                    raise Stop("that backup doesn't say which version ran. Use --image, see: docker-backup list " + app)
                 say("NOTE: that backup doesn't say which version ran, so the version isn't changed.")
     if target and now and target["exact"] == now["exact"]:
-        say(f"NOTE: {app} ran the same version then as now. The backups from before an update: server-restore list {app}")
+        say(f"NOTE: {app} ran the same version then as now. The backups from before an update: docker-backup list {app}")
         target = None
         if not want_data:
             raise Stop(f"{app} already runs that version")
@@ -429,24 +436,26 @@ def cmd_restore(args):
         say(f"  data      from the backup of {snap['when']:%A %F %H:%M}. Anything saved in {app} since then goes away.")
         say(f"            The current data ({', '.join(f'{APPDATA}/{f}' for f in folders(app))}) is set aside, not deleted.")
     else:
-        say("  data      stays (a copy is set aside)")
+        say("  data      stays as it is now (a copy is set aside)")
+        if folders(app):
+            say("            If the newer version has changed the data, the older one may not be able to read it. Then restore both.")
     if target:
-        say(f"  version   {now['version'] if now else '?'} -> {target['version']}, and it stays there (no updates) until: server-restore unpin {app}")
+        say(f"  version   {now['version'] if now else '?'} -> {target['version']}, and it stays there (no updates) until: docker-backup unpin {app}")
     else:
         say(f"  version   stays: {now['version'] if now else '?'}")
-    say(f"  undo      server-restore revert {app}")
+    say(f"  undo      docker-backup revert {app}")
     confirm(args)
     keep = snap if want_data else None
     why = f"restored the data of {snap['when']:%F}" if keep else "went back to an earlier version"
     m = change(app, keep, target, pin, why, args)
-    return report(app, f"To undo: server-restore revert {app}")
+    return report(app, f"To undo: docker-backup revert {app}")
 
 
 def cmd_revert(args):
-    """Undo the app's last restore: the data, and the version it had then."""
-    left = entries(args.app)
+    """Undo the app's last restore, or only its data or its version."""
+    left = [m for m in entries(args.app) if not args.what or m["state"] != "done" or args.what in m["parts"]]
     if not left:
-        raise Stop("nothing to revert" + (f" for {args.app}" if args.app else ""))
+        raise Stop("nothing to revert" + (f" for {args.app}" if args.app else "") + (f" ({args.what})" if args.what else ""))
     m = left[-1]
     app, d = m["app"], os.path.join(ASIDE, m["id"])
     if m["state"] == "preparing":  # interrupted before anything was touched, except perhaps the version file
@@ -455,20 +464,38 @@ def cmd_revert(args):
         shutil.rmtree(d)
         say(f"The restore of {app} at {m['time']} was interrupted before it changed anything. Cleaned up.")
         return 0
-    version = m["pin_before"] != m["pin_after"] or m["before"]["exact"] != m["after"]["exact"]
     unfinished = m["state"] != "done"
+    if m["state"] == "reverting":     # go on with what was asked for then
+        parts, data = m["reverting"]["parts"], m["reverting"]["data"]
+    elif unfinished:                  # a restore cut off halfway: everything as it was
+        parts, data = m["parts"], True
+    else:
+        parts = [args.what] if args.what else m["parts"]
+        data = "data" in parts or args.data_too
+    data = data and bool(m["folders"])
+    version = "version" in parts
+    rest = [p for p in m["parts"] if p not in parts]
+    if data and not unfinished and not os.path.isdir(f"{d}/before"):
+        raise Stop("the data from before that restore isn't there any more")
     preflight(app, version and not unfinished, args)
     now = running(app) or m["after"]
     say(f"\nRevert {app} to how it was before {m['time']} ({m['why']}):")
-    if m["folders"]:
+    if data:
         say(f"  data      the data set aside then comes back. What's there now is deleted, with everything saved since {m['time']}.")
+    elif m["folders"]:
+        say("  data      stays as it is now" + (f" (to also go back to the data from before {m['time']}: --data-too)" if "data" not in m["parts"] else ""))
     if version:
         say(f"  version   {now['version']} -> {m['before']['version']} ({m['pin_before'] or 'updates again as usual'})")
+    else:
+        say(f"  version   stays: {now['version']}")
+    if rest == ["version"] and pins().get(app):
+        say("  careful   that data is from the newer version. The older one, which stays, may not be able to read it.")
     if len([x for x in left if x['app'] == app]) > 1:
         say("  note      there's an older restore too. Run revert again to undo that one.")
     confirm(args)
     # Marked before the version file is touched, so an interrupted revert can be run again.
     state, m["state"] = m["state"], "reverting"
+    m["reverting"] = {"parts": parts, "data": data}
     save(m)
     if version:
         say("Fetching the version from before and building the configuration ...")
@@ -491,23 +518,30 @@ def cmd_revert(args):
     try:
         say(f"Stopping {app} ...")
         run("systemctl", "stop", unit(app))
-        put_back(m)
+        if data:
+            put_back(m)
         if version:
             say("Switching version ...")
             set_version(app, m["pin_before"], "switch")
         say(f"Starting {app} ...")
         run("systemctl", "start", unit(app))
     except Stop as e:
-        raise Stop(f"{e}\n\nThe revert stopped halfway. Nothing is deleted. Fix the problem and run it again: server-restore revert {app}")
+        raise Stop(f"{e}\n\nThe revert stopped halfway. Nothing is deleted. Fix the problem and run it again: docker-backup revert {app}")
     if version:
         history(app, now, m["before"], "reverted a restore")
         commit(f"{app}: reverted the restore, version {m['before']['version']}")
     if healthy(app):
+        if rest:  # the other half can still be reverted
+            m["parts"], m["state"] = rest, "done"
+            save(m)
+            shutil.rmtree(f"{d}/discard", ignore_errors=True)
+            say(f"\nOK: {app} is running, with the {' and '.join(parts)} from before {m['time']}. To undo the {rest[0]} too: docker-backup revert {app} {rest[0]}")
+            return 0
         shutil.rmtree(d)
-        say(f"\nOK: {app} is running, as it was before {m['time']}.")
+        say(f"\nOK: {app} is running, " + (f"as it was before {m['time']}." if data or not m["folders"] else f"with the version from before {m['time']} and the data as it was now."))
         return 0
     say(f"\nWARNING: {app} has its data and version from before, but doesn't run properly: journalctl -u {unit(app)} -n 50\n"
-        f"The data from the restore is kept in {d}/discard. Delete that folder when it isn't needed.")
+        f"What was replaced or set aside is kept in {d}. Delete that folder when it isn't needed.")
     os.rename(f"{d}/restore.json", f"{d}/reverted.json")
     return 1
 
@@ -524,10 +558,10 @@ def cmd_unpin(args):
     target = image_info(normal)
     now = running(app)
     say(f"\nLet {app} update again:\n  version   {now['version'] if now else '?'} -> {target['version']} ({normal})"
-        f"\n  data      stays (a copy is set aside)\n  undo      server-restore revert {app}")
+        f"\n  data      stays (a copy is set aside)\n  undo      docker-backup revert {app}")
     confirm(args)
     change(app, None, target, None, "updates again", args)
-    return report(app, f"To undo: server-restore revert {app}")
+    return report(app, f"To undo: docker-backup revert {app}")
 
 
 def cmd_files(args):
@@ -560,7 +594,7 @@ def cmd_list(args):
             say(f"  {s['id'][:8]}  {line}")
         for s, v, to in rows:
             if to and in_backup(args.app):
-                say(f"\nTo go back to before the latest version change ({label(v)}):\n  server-restore restore {args.app} --backup {s['id'][:8]}")
+                say(f"\nTo go back to before the latest version change ({label(v)}):\n  docker-backup restore {args.app} version --backup {s['id'][:8]}   (or: data, both)")
                 break
         say("\nVersion changes:")
         text = open(HISTORY).read() if os.path.exists(HISTORY) else ""
@@ -578,7 +612,7 @@ def cmd_status(args):
     say("\nRestores that can be reverted:" if left else "No restores to revert.")
     for m in left:
         size = run("du", "-sh", os.path.join(ASIDE, m["id"])).split()[0]
-        say(f"  {m['time']}  {m['app']}: {m['why']}  ({size})" + ("" if m["state"] == "done" else f"  UNFINISHED: run server-restore revert {m['app']}"))
+        say(f"  {m['time']}  {m['app']}: {m['why']}  [{' + '.join(m['parts'])}]  ({size})" + ("" if m["state"] == "done" else f"  UNFINISHED: run docker-backup revert {m['app']}"))
     return 0
 
 
@@ -589,7 +623,7 @@ def cmd_clean(args):
     if not left:
         raise Stop(f"nothing set aside for {args.app}")
     if any(m["state"] != "done" for m in left):
-        raise Stop(f"a restore of {args.app} isn't finished. Run: server-restore revert {args.app}")
+        raise Stop(f"a restore of {args.app} isn't finished. Run: docker-backup revert {args.app}")
     say(f"Delete what was set aside for {args.app}? These can't be reverted after that:")
     for m in left:
         say(f"  {m['time']}  {m['why']}")
@@ -616,26 +650,28 @@ def choose(title, options, default=None):
             return options[int(a) - 1][1]
 
 
+def ask_what(app):
+    if not in_backup(app):
+        return "version"
+    return choose("What?", [("only the version (the data stays): the app is broken since an update, but its data is fine", "version"),
+                            ("only the data (the version stays): something was deleted or damaged in the app", "data"),
+                            ("both: an update has also changed or damaged the data", "both")])
+
+
 def interactive(args):
     args.app = choose("Which app?", [(a + ("" if in_backup(a) else "  (only the version, no data in the backup)"), a) for a in sorted(APPS)])
     if entries(args.app):
-        say(f"\n{args.app} was restored {entries(args.app)[-1]['time']}. To undo that instead: Ctrl-C, then server-restore revert {args.app}")
+        say(f"\n{args.app} was restored {entries(args.app)[-1]['time']}. To undo that instead: Ctrl-C, then docker-backup revert {args.app}")
     now = running(args.app)
     rows = backups_of(args.app, now)
     say(f"\n{args.app} runs now: {label(now)}" if now else f"\n{args.app} isn't running")
     args.backup = choose("Which backup? (did an update break it? Then the one marked with the change)",
                          [(line, s["id"]) for (s, _, _), line in zip(rows, backup_lines(rows))], 1)
-    if in_backup(args.app):
-        what = choose("What?", [("the data and the version it had then", ""), ("only the data", "data_only"), ("only the version", "version_only")], 1)
-        if what:
-            setattr(args, what, True)
-    else:
-        args.version_only = True
     return cmd_restore(args)
 
 
 def main():
-    p = argparse.ArgumentParser(prog="server-restore", description="Put an app back to an earlier backup and version, and undo it. "
+    p = argparse.ArgumentParser(prog="docker-backup", description="Put an app back to an earlier backup and version, and undo it. "
                                 "Without a command: asks what to restore.")
     sub = p.add_subparsers(dest="cmd")
 
@@ -649,12 +685,12 @@ def main():
         return c
 
     r = add("restore", cmd_restore, "restore an app (without an app: asks)", "optional")
+    r.add_argument("what", nargs="?", choices=["data", "version", "both"], help="the rest stays as it is. Without it: asks")
     r.add_argument("--backup", default="latest", help="a date (2027-01-03), an id, or latest (default)")
-    g = r.add_mutually_exclusive_group()
-    g.add_argument("--data-only", action="store_true", help="keep the current version")
-    g.add_argument("--version-only", action="store_true", help="keep the current data")
-    g.add_argument("--image", help="keep the current data, and use this exact image (name@sha256:...)")
-    add("revert", cmd_revert, "undo the last restore: the data and version from before it", "optional")
+    r.add_argument("--image", help="with version: this exact image (name@sha256:...) instead of the one from a backup")
+    v = add("revert", cmd_revert, "undo the last restore of an app", "optional")
+    v.add_argument("what", nargs="?", choices=["data", "version"], help="only undo this half. Without it: what the restore changed")
+    v.add_argument("--data-too", action="store_true", help="after a version change: also go back to the data from before it")
     add("unpin", cmd_unpin, "let an app that's held at a version update again", "needed")
     add("status", cmd_status, "apps held at a version, and restores that can be reverted")
     add("list", cmd_list, "the backups, and an app's version changes", "optional")

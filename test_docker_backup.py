@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests of server-restore.py with fake docker, restic, systemd and server-rebuild, in a temporary folder.
-Touches nothing else on the computer. Run: python3 test_server_restore.py (needs git)"""
+"""Tests of docker-backup.py with fake docker, restic, systemd and server-rebuild, in a temporary folder.
+Touches nothing else on the computer. Run: python3 test_docker_backup.py (needs git)"""
 import json
 import os
 import shutil
@@ -96,7 +96,7 @@ class Restore(unittest.TestCase):
         return json.load(open(f"{self.t}/state"))
 
     def go(self, *args, code=0, stdin="", **env):
-        p = subprocess.run([sys.executable, "-I", f"{HERE}/server-restore.py", f"{self.t}/cfg", *args], input=stdin,
+        p = subprocess.run([sys.executable, "-I", f"{HERE}/docker-backup.py", f"{self.t}/cfg", *args], input=stdin,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**self.env, **env})
         self.assertEqual(p.returncode, code, p.stdout)
         return p.stdout
@@ -121,7 +121,7 @@ class Restore(unittest.TestCase):
         self.assertEqual(subprocess.run(["git", "-C", f"{self.t}/repo", "status", "--porcelain"], stdout=subprocess.PIPE, env=self.env).stdout, b"")
 
     def test_restore_and_revert(self):
-        self.go("restore", "App", "--yes")
+        self.go("restore", "App", "both", "--yes")
         self.assertEqual(self.db(), "backup 2|run by 1.0")
         self.assertEqual(self.pins(), {"App": f"reg/app@{OLD}"})
         self.assertEqual(self.runs()["id"], OLD)
@@ -134,20 +134,58 @@ class Restore(unittest.TestCase):
         self.assertIn("reverted", self.go("list", "App"))
 
     def test_data_only(self):
-        self.go("restore", "App", "--data-only", "--backup", "2027-01-02", "--yes")
+        self.go("restore", "App", "data", "--backup", "2027-01-02", "--yes")
         self.assertEqual(self.db(), "backup 1|run by 2.0")
         self.assertNotIn("server-rebuild", open(f"{self.t}/log").read())
         self.go("revert", "--yes")
         self.assertOriginal()
 
     def test_version_only(self):
-        self.go("restore", "App", "--version-only", "--yes")
+        self.go("restore", "App", "version", "--yes")
         self.assertEqual(self.db(), "live|run by 1.0")
-        self.go("revert", "App", "--yes")
+        self.go("revert", "App", "--yes")   # what was saved in between stays
+        self.assertEqual((self.db(), self.pins(), self.runs()["id"]), ("live|run by 1.0|run by 2.0", {}, NEW))
+        self.assertEqual(self.aside(), [])
+
+    def test_version_only_revert_with_data(self):
+        self.go("restore", "App", "version", "--yes")
+        self.go("revert", "App", "--data-too", "--yes")
         self.assertOriginal()
 
+    def test_revert_one_half_at_a_time(self):
+        for first, second in (("data", "version"), ("version", "data")):
+            with self.subTest(first):
+                self.go("restore", "App", "both", "--yes")
+                self.go("revert", "App", first, "--yes")
+                self.assertEqual(self.db().split("|")[0], "live" if first == "data" else "backup 2")
+                self.assertEqual(self.runs()["id"], OLD if first == "data" else NEW)
+                self.go("revert", "App", first, "--yes", code=1)
+                self.go("revert", "App", second, "--yes")
+                self.assertEqual((self.db().split("|")[0], self.pins(), self.runs()["id"]), ("live", {}, NEW))
+                self.assertEqual(self.aside(), [])
+
+    def test_data_and_version_restored_separately(self):
+        """The older of the two can be reverted without touching the newer one."""
+        self.go("restore", "App", "data", "--yes")
+        self.go("restore", "App", "version", "--yes")
+        self.go("revert", "App", "data", "--yes")
+        self.assertEqual((self.db().split("|")[0], self.runs()["id"]), ("live", OLD))
+        self.go("revert", "App", "version", "--yes")
+        self.assertEqual((self.db().split("|")[0], self.pins(), self.runs()["id"]), ("live", {}, NEW))
+
+    def test_half_revert_killed_and_repeated(self):
+        for half in ("data", "version"):
+            for step in ("systemctl stop docker-App", "systemctl start"):
+                with self.subTest(half + " " + step):
+                    self.go("restore", "App", "both", "--yes")
+                    self.go("revert", "App", half, "--yes", code=-9, KILL=step)
+                    self.go("revert", "App", "--yes")   # finishes the same half
+                    self.assertEqual((self.db().split("|")[0], self.runs()["id"]), ("live", OLD) if half == "data" else ("backup 2", NEW))
+                    self.go("revert", "App", "--yes")
+                    self.assertEqual((self.db().split("|")[0], self.pins(), self.runs()["id"]), ("live", {}, NEW))
+
     def test_old_backup_without_versions(self):
-        self.assertIn("isn't changed", self.go("restore", "App", "--backup", "1111", "--yes"))
+        self.assertIn("isn't changed", self.go("restore", "App", "both", "--backup", "1111", "--yes"))
         self.assertEqual(self.pins(), {})
 
     def test_list_shows_which_backup_is_from_before_the_update(self):
@@ -157,27 +195,27 @@ class Restore(unittest.TestCase):
             self.assertIn("1.0 (aaaaaaaa)", newest)
             self.assertIn("<- last before the change to 2.0 (bbbbbbbb)", newest)
             self.assertIn("version not recorded", older)
-            self.assertIn("  server-restore restore App --backup 22222222", lines)
+            self.assertIn("  docker-backup restore App version --backup 22222222   (or: data, both)", lines)
         self.assertEqual(open(f"{self.t}/log").read().count("dump " + "2" * 64), 1)
-        self.go("restore", "App", "--backup", "22222222", "--yes")
+        self.go("restore", "App", "both", "--backup", "22222222", "--yes")
         self.assertEqual(self.runs()["id"], OLD)
-        self.assertIn("same version", self.go("restore", "App", "--yes"))
+        self.assertIn("same version", self.go("restore", "App", "both", "--yes"))
 
     def test_app_without_data(self):
-        self.assertIn("isn't in the backup", self.go("restore", "Nodata", "--yes", code=1))
-        self.go("restore", "Nodata", "--version-only", "--yes")
+        self.assertIn("isn't in the backup", self.go("restore", "Nodata", "data", "--yes", code=1))
+        self.go("restore", "Nodata", "version", "--yes")
         self.assertEqual(self.runs("Nodata")["id"], OLD)
         self.go("revert", "Nodata", "--yes")
         self.assertEqual(self.runs("Nodata")["id"], NEW)
 
     def test_excluded_app_is_never_restored_from_backup(self):
-        self.go("restore", "Big", "--yes", code=1)
+        self.go("restore", "Big", "both", "--yes", code=1)
         self.go("restore", "Big", "--image", f"reg/big@{OLD}", "--yes")
         self.assertEqual(open(f"{self.t}/appdata/big/db").read(), "big")
 
     def test_two_restores_revert_one_at_a_time(self):
-        self.go("restore", "App", "--yes")
-        self.go("restore", "App", "--data-only", "--backup", "1111", "--yes")
+        self.go("restore", "App", "both", "--yes")
+        self.go("restore", "App", "data", "--backup", "1111", "--yes")
         self.go("revert", "App", "--yes")
         self.assertEqual((self.db().split("|")[0], self.runs()["id"]), ("backup 2", OLD))
         self.go("revert", "App", "--yes")
@@ -185,7 +223,7 @@ class Restore(unittest.TestCase):
 
     def test_latest_moved_meanwhile(self):
         """Revert brings back the image from before, not whatever :latest is now (as after a reinstall)."""
-        self.go("restore", "App", "--yes")
+        self.go("restore", "App", "both", "--yes")
         s = self.state()
         s["local"]["reg/app:latest"] = NEWER
         self.write_state(s)
@@ -193,7 +231,7 @@ class Restore(unittest.TestCase):
         self.assertOriginal()
 
     def test_unpin_and_revert_it(self):
-        self.go("restore", "App", "--yes")
+        self.go("restore", "App", "both", "--yes")
         s = self.state()
         s["registry"]["reg/app:latest"] = NEWER
         self.write_state(s)
@@ -207,7 +245,7 @@ class Restore(unittest.TestCase):
             with self.subTest(step):
                 if os.path.exists(f"{self.t}/failed"):
                     os.remove(f"{self.t}/failed")
-                self.assertIn("as it was before", self.go("restore", "App", "--yes", code=1, FAIL=step))
+                self.assertIn("as it was before", self.go("restore", "App", "both", "--yes", code=1, FAIL=step))
                 self.assertOriginal()
                 self.assertEqual(self.aside(), [])
 
@@ -215,7 +253,7 @@ class Restore(unittest.TestCase):
         """As in a power cut, at every step."""
         for step in ("restic-r2 restore", "server-rebuild build", "systemctl stop docker-App", "server-rebuild switch", "systemctl start"):
             with self.subTest(step):
-                self.go("restore", "App", "--yes", code=-9, KILL=step)
+                self.go("restore", "App", "both", "--yes", code=-9, KILL=step)
                 self.assertIn("UNFINISHED", self.go("status"))
                 self.go("revert", "App", "--yes")
                 self.assertOriginal()
@@ -227,38 +265,39 @@ class Restore(unittest.TestCase):
                 with self.subTest(how + " " + step):
                     if os.path.exists(f"{self.t}/failed"):
                         os.remove(f"{self.t}/failed")
-                    self.go("restore", "App", "--yes")
+                    self.go("restore", "App", "both", "--yes")
                     self.go("revert", "App", "--yes", code=code, **{how: step})
                     self.go("revert", "App", "--yes")
                     self.assertOriginal()
                     self.assertEqual(self.aside(), [])
 
     def test_refuses(self):
-        self.assertIn("nothing changed", self.go("restore", "App", code=1, stdin="no\n"))
+        self.assertIn("nothing changed", self.go("restore", "App", "both", code=1, stdin="no\n"))
+        self.assertIn("data, version or both", self.go("restore", "App", "--yes", code=1))
         self.go("restore", "Nope", "--yes", code=1)
-        self.go("restore", "App", "--backup", "2020-01-01", "--yes", code=1)
+        self.go("restore", "App", "both", "--backup", "2020-01-01", "--yes", code=1)
         self.go("restore", "App", "--image", f"other/app@{OLD}", "--yes", code=1)
         self.go("revert", "App", "--yes", code=1)
         s = self.state()
         s["active"] = {"server-backup.service": "activating"}
         self.write_state(s)
-        self.assertIn("server-backup is running", self.go("restore", "App", "--yes", code=1))
+        self.assertIn("server-backup is running", self.go("restore", "App", "both", "--yes", code=1))
         s["active"] = {}
         self.write_state(s)
         open(f"{self.t}/repo/other", "w").write("x")
-        self.assertIn("uncommitted", self.go("restore", "App", "--yes", code=1))
+        self.assertIn("uncommitted", self.go("restore", "App", "both", "--yes", code=1))
         self.assertEqual(self.db(), "live")
         self.assertEqual(self.aside(), [])
 
     def test_menu(self):
-        self.assertIn("<- last before the change to 2.0", self.go(stdin="1\n\n\nyes\n"))   # App, the newest backup, data and version
+        self.assertIn("<- last before the change to 2.0", self.go(stdin="1\n\n3\nyes\n"))   # App, the newest backup, data and version
         self.assertEqual(self.db(), "backup 2|run by 1.0")
 
     def test_files_and_clean(self):
         self.go("files", "App")
         self.assertOriginal()
         self.assertEqual(len(os.listdir(f"{self.t}/files")), 1)
-        self.go("restore", "App", "--yes")
+        self.go("restore", "App", "both", "--yes")
         self.go("clean", "App", "--yes")
         self.assertEqual(self.aside(), [])
         self.assertEqual(json.loads(self.go("versions"))["App"]["exact"], f"reg/app@{OLD}")

@@ -1,20 +1,22 @@
 # docker-backup
 
-`server-restore` puts **one Docker app** back to an earlier [restic](https://restic.net) backup: its data, the exact image version it ran then, or both. If that didn't help, `server-restore revert` undoes it, and the app is back as it was.
+`docker-backup` puts **one Docker app** back to an earlier [restic](https://restic.net) backup: its data, the exact image version it ran then, or both. If that didn't help, `docker-backup revert` undoes it, and the app is back as it was.
 
 It's made for a NixOS server whose containers are declared with `virtualisation.oci-containers` (Docker, one systemd service `docker-<Name>` each). One Python file, standard library only.
 
 ```
-server-restore                                   asks which app, which backup, and what
-server-restore restore <app> --backup 2027-01-03 [--data-only | --version-only]
-server-restore restore <app> --image <name@sha256:...>    keep the data, use this version
-server-restore revert [app]                      undo the last restore
-server-restore unpin <app>                       let it update again
-server-restore status                            apps held at a version, restores that can be reverted
-server-restore list [app]                        the backups and what the app ran in each, and its version changes
-server-restore files <app> [--backup ...]        copy the data from a backup to a separate folder
-server-restore clean <app>                       delete what was set aside
-server-restore versions                          what every container runs, as JSON
+docker-backup                                                   asks which app, which backup, and what
+docker-backup restore <app> version --backup 2027-01-03         only the version, the data stays
+docker-backup restore <app> data                                --backup 2027-01-03   only the data, the version stays
+docker-backup restore <app> both                                --backup 2027-01-03
+docker-backup restore <app> version --image <name@sha256:...>   a version that isn't in a backup
+docker-backup revert [app] [data|version]                       undo the last restore, or only that half of it
+docker-backup unpin <app>                                       let it update again
+docker-backup status                                            apps held at a version, restores that can be reverted
+docker-backup list [app]                                        the backups and what the app ran in each, and its version changes
+docker-backup files <app> [--backup ...]                        copy the data from a backup to a separate folder
+docker-backup clean <app>                                       delete what was set aside
+docker-backup versions                                          what every container runs, as JSON
 ```
 
 ## How it works
@@ -24,12 +26,12 @@ server-restore versions                          what every container runs, as J
 3. **Hold the version.** The exact image is written to `container-versions.json` in the NixOS repository, applied and committed. The app stays there until `unpin`.
 4. **Check** that the container runs, and is healthy if it has a health check.
 
-If a step fails, everything is put back. After a power cut, `revert` finishes the job. `revert` deletes the restored data, moves the old folders back, and returns to the same image as before, also when `:latest` has moved since then.
+If a step fails, everything is put back. After a power cut, `revert` finishes the job. `revert` undoes what the restore changed: for data, it deletes the restored folders and moves the old ones back; for a version, it returns to the same image as before, also when `:latest` has moved since then. The two are independent: after a version change, `revert` leaves the data as it is now, unless `--data-too` is given.
 
 ## What it needs
 
 - `docker` (with the containerd image store, where an image's id is its registry digest), `systemctl`, `nix`, `git`, `du` and `cp` in `PATH`.
-- **`restic-r2`**: restic with the repository and password already set. Backups have the tag `nightly` and hold the whole appdata folder, plus the output of `server-restore versions` as a file, written just before each backup. Without that file only the data can be restored.
+- **`restic-r2`**: restic with the repository and password already set. Backups have the tag `nightly` and hold the whole appdata folder, plus the output of `docker-backup versions` as a file, written just before each backup. Without that file only the data can be restored.
 - **`server-rebuild build|switch`**: builds or applies the NixOS configuration.
 - The NixOS configuration must read `container-versions.json` (`{"<Name>": "<name@sha256:...>"}`) and let it win over the container's `image`:
 
@@ -44,7 +46,7 @@ If a step fails, everything is put back. After a power cut, `revert` finishes th
 
 ## Settings
 
-A JSON file, given as the first argument: `python3 server-restore.py config.json <command>`.
+A JSON file, given as the first argument: `python3 docker-backup.py config.json <command>`.
 
 | Key | What |
 |---|---|
@@ -65,7 +67,7 @@ A JSON file, given as the first argument: `python3 server-restore.py config.json
 ## Tests
 
 ```
-python3 test_server_restore.py
+python3 test_docker_backup.py
 ```
 
 With fake `docker`, `restic-r2`, `systemctl` and `server-rebuild` in a temporary folder: every command, a failure and a power cut at the main steps, repeated restores, and a `:latest` that moved in between.
