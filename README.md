@@ -1,6 +1,6 @@
 # server-restore
 
-`server-restore` puts **one Docker app** back to an earlier [restic](https://restic.net) backup: its data, the exact image version it ran then, or both. If that didn't help, `server-restore revert` undoes it, and the app is back as it was.
+`server-restore` puts **one Docker app** back to an earlier [restic](https://restic.net) backup: its data, the exact image version it ran then, or both. If that didn't help, `server-restore revert` undoes it, and the app is back as it was. It does the same with **any file or folder** in the backup, also outside the apps' data.
 
 It's made for a NixOS server whose containers are declared with `virtualisation.oci-containers` (Docker, one systemd service `docker-<Name>` each). One Python file, standard library only.
 
@@ -37,7 +37,24 @@ As root on the server:
    - **No, the update wasn't the problem:** `server-restore revert PeaNUT`.
 4. **When all is well:** `server-restore clean PeaNUT` deletes the data that was set aside. After that, the restore can't be reverted.
 
+## A file or folder
+
+Give its whole path instead of an app's name. It can be a single file in an app's data, or anything else in the backup:
+
+```
+server-restore list /etc/app/app.conf                        # what each backup has there. For a folder: also what's in it
+server-restore restore /etc/app/app.conf --backup 2027-01-03
+server-restore revert /etc/app/app.conf                      # undo it
+```
+
+- **What's there now is set aside,** and comes back with `revert`. A restored folder becomes exactly as in the backup: files made since then go away (`revert` brings them back).
+- **What uses it is stopped meanwhile and started again:** the app whose data it's in, and the services in the setting `units`. It says which before you type `yes`. Anything else that uses the file, you restart yourself.
+- **It refuses** a folder that's only partly in the backup (such as `/var/lib`), since the rest of it would disappear, and all the apps at once.
+- **If the same files were restored twice in different ways** (an app, and a file in it), the newest has to be reverted first. It says so.
+
 ## Commands
+
+`<app>` is a container's name, with capitals. Where it says `<app or path>`, a file or folder works too.
 
 | Command | What |
 |---|---|
@@ -45,18 +62,19 @@ As root on the server:
 | `server-restore restore <app> version --backup 2027-01-03` | only the version, from that day's backup. Without `--backup`: the latest |
 | `server-restore restore <app> data --backup 2027-01-03` | only the data |
 | `server-restore restore <app> both --backup 2027-01-03` | both |
+| `server-restore restore <path> --backup 2027-01-03` | a file or folder |
 | `server-restore restore <app> version --image <name@sha256:...>` | this exact version, such as a `from` line in `list` |
-| `server-restore revert [app]` | undo the last restore |
+| `server-restore revert [app or path]` | undo the last restore |
 | `server-restore revert <app> data` or `version` | undo only that half |
 | `server-restore revert <app> --data-too` | after a version change: also go back to the data from before it |
 | `server-restore unpin <app>` | update again: takes the newest version now. Can be reverted |
 | `server-restore status` | apps held at a version, and restores that can be reverted |
-| `server-restore list [app]` | the backups, what the app ran in each, and its version changes |
-| `server-restore files <app> --backup 2027-01-03` | copies the data to a separate folder and changes nothing else: for fetching a single file |
-| `server-restore clean <app>` | deletes what was set aside |
+| `server-restore list [app or path]` | the backups, what the app ran in each and its version changes, or what each has at the path |
+| `server-restore files <app or path> --backup 2027-01-03` | puts a copy in a separate folder and changes nothing else: to look or compare first |
+| `server-restore clean <app or path>` | deletes what was set aside |
 | `server-restore versions` | what every container runs, as JSON, for the backup |
 
-`--yes` skips the question. The app names are the containers' names, with capitals.
+`--yes` skips the question.
 
 ## What happens to the data
 
@@ -68,7 +86,7 @@ As root on the server:
 - **If a step fails,** everything is put back by itself. After a power cut in the middle, `status` says `UNFINISHED`: run `server-restore revert <app>`.
 - **Restored more than once?** Each `revert` undoes one restore, the newest first. `revert <app> data` undoes the newest one that changed the data.
 - **Old versions are downloaded again** from where they came from. If the maker has deleted one, the restore stops before changing anything.
-- **The containers' env files** aren't touched.
+- **The containers' env files** aren't touched. They can be restored by their path.
 - It refuses to run during a backup or update, or within 15 minutes before one. To change a version, the NixOS repository must have no uncommitted changes.
 
 ## How it works
@@ -110,11 +128,12 @@ A JSON file, given as the first argument: `python3 server-restore.py config.json
 | `versions` | where the output of `versions` is in the backups |
 | `cache` | folder for what the backups say about versions, so `list` is quick |
 | `excludes` | folders in appdata that aren't in the backups. An app whose whole folder is listed is never restored from one |
+| `units` | optional, `{"<path>": ["<service>"]}`: what to stop and start when that path, or something in it, is restored |
 | `busy_units` | systemd services (with timers) it must not run together with |
 | `root` | `true`: refuse to run as another user |
 | `health_seconds`, `steady_seconds` | how long to wait for the container, and how long it must run without a restart |
 
-## By hand, if the tool doesn't work
+## Emergency: if the tool itself doesn't work
 
 ```bash
 systemctl stop docker-<Name>
@@ -132,7 +151,7 @@ For the version, put the exact image in `container-versions.json`, such as `{ "G
 python3 test_server_restore.py
 ```
 
-With fake `docker`, `restic-r2`, `systemctl` and `server-rebuild` in a temporary folder: every command, a failure and a power cut at the main steps, repeated restores, and a `:latest` that moved in between.
+With fake `docker`, `restic-r2`, `systemctl` and `server-rebuild` in a temporary folder: every command, a failure and a power cut at the main steps, repeated restores, files and folders, and a `:latest` that moved in between.
 
 ## License
 

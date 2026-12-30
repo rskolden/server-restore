@@ -44,6 +44,7 @@ if name == "server-rebuild":
 if name == "systemctl":
     if a[0] == "is-active": print(S.get("active", {}).get(a[1], "inactive"))
     app = a[1][7:-8]
+    if not a[1].startswith("docker-"): done()
     if a[0] == "stop": S["running"].pop(app, None)
     if a[0] == "start":
         img = S["conf"][app]; S["running"][app] = {"image": img, "id": S["local"][img]}
@@ -52,10 +53,20 @@ if name == "systemctl":
     done()
 if name == "nix": print("same"); done()
 if name == "restic-r2":
-    if a[0] == "snapshots": print(json.dumps([{"id": "1" * 64, "time": "2027-01-02T04:00:00.123456789+01:00"}, {"id": "2" * 64, "time": "2027-01-03T04:00:00.1+01:00"}])); done()
+    if a[0] == "snapshots": print(json.dumps([{"id": "1" * 64, "time": "2027-01-02T04:00:00.123456789+01:00", "paths": [T + "/appdata", T + "/sec"]}, {"id": "2" * 64, "time": "2027-01-03T04:00:00.1+01:00", "paths": [T + "/appdata", T + "/sec"]}])); done()
     if a[0] == "dump":
         if a[1][0] == "1": sys.exit("not in snapshot")
         print(json.dumps({"App": {"image": "reg/app:latest", "exact": "reg/app@%s", "version": "1.0"}, "Nodata": {"image": "reg/nodata:latest", "exact": "reg/nodata@%s", "version": "1.0"}})); done()
+    B = T + "/backup" + (a[1] if a[0] == "restore" else a[2])[0]   # what the backup has, for files and folders
+    if a[0] == "ls":
+        p = a[3]; print(json.dumps({"struct_type": "snapshot", "paths": []}))
+        if os.path.lexists(B + p):
+            for x in [p] + ([p + "/" + n for n in sorted(os.listdir(B + p))] if os.path.isdir(B + p) else []):
+                print(json.dumps({"path": x, "type": "dir" if os.path.isdir(B + x) else "file", "size": 5, "mtime": "2027-01-01T01:02:03Z"}))
+        done()
+    if a[0] == "restore" and os.path.exists(B + a[1].split(":")[1] + a[a.index("--include") + 1]):
+        n = a[a.index("--include") + 1]; to = a[a.index("--target") + 1]; os.makedirs(to)
+        os.system("cp -a '%%s' '%%s'" %% (B + a[1].split(":")[1] + n, to)); done()
     if a[0] == "restore":
         to = a[a.index("--target") + 1] + "/app"; os.makedirs(to); open(to + "/db", "w").write("backup " + a[1][0]); done()
 sys.exit("fake: unknown " + line)
@@ -87,7 +98,130 @@ class Restore(unittest.TestCase):
                    "appdata": f"{t}/appdata", "repo": f"{t}/repo", "aside": f"{t}/aside", "files": f"{t}/files", "history": f"{t}/history",
                    "versions": "/v.json", "excludes": [f"{t}/appdata/big", f"{t}/appdata/app/cache"], "git": ["git"], "root": False,
                    "system": "flake", "cache": f"{t}/cache", "busy_units": ["server-backup", "container-update"],
+                   "units": {f"{t}/sec/app.env": ["docker-App.service"], f"{t}/sec/vpn": ["vpn.service"]},
                    "health_seconds": 2, "steady_seconds": 0, "test": True}, open(f"{t}/cfg", "w"))
+
+    def files_setup(self):
+        """Files outside appdata, now and in the backup of 2027-01-03 (the other one has only app.env)."""
+        t = self.t
+        for f, now, then in ((f"{t}/sec/app.env", "now", "then"), (f"{t}/sec/vpn/key", "now", "then"), (f"{t}/sec/vpn/old", None, "then"),
+                             (f"{t}/sec/vpn/new", "now", None), (f"{t}/sec/gone", None, "then"), (f"{t}/appdata/app/one", "now", "then")):
+            for path, text in ((f, now), (f"{t}/backup2{f}", then)):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                if text:
+                    open(path, "w").write(text)
+        os.chmod(f"{t}/backup2{t}/sec/app.env", 0o600)
+        os.makedirs(f"{t}/backup1{t}/sec")
+        open(f"{t}/backup1{t}/sec/app.env", "w").write("older")
+        s = self.state()
+        s["active"] = {"docker-App.service": "active", "vpn.service": "active"}
+        self.write_state(s)
+
+    def tree(self):
+        out = {}
+        for top in ("sec", "appdata"):
+            for d, _, fs in os.walk(f"{self.t}/{top}"):
+                out.update({os.path.relpath(f"{d}/{f}", self.t): open(f"{d}/{f}").read().split("|")[0] for f in fs})
+        return out
+
+    def commands(self):
+        return [x for x in open(f"{self.t}/log").read().splitlines() if x.startswith(("systemctl st", "server-rebuild"))]
+
+    def test_file(self):
+        self.files_setup()
+        t, was = self.t, self.tree()
+        self.go("restore", f"{t}/sec/app.env", "--yes")
+        self.assertEqual(self.tree(), {**was, "sec/app.env": "then"})
+        self.assertEqual(os.stat(f"{t}/sec/app.env").st_mode & 0o777, 0o600)
+        self.assertEqual(self.commands(), ["systemctl stop docker-App.service", "systemctl start docker-App.service"])
+        self.go("restore", f"{t}/sec/app.env", "--backup", "2027-01-02", "--yes")
+        self.assertEqual(self.tree()["sec/app.env"], "older")
+        self.go("revert", f"{t}/sec/app.env", "--yes")
+        self.assertEqual(self.tree()["sec/app.env"], "then")
+        self.go("revert", f"{t}/sec/app.env", "--yes")
+        self.assertEqual((self.tree(), self.aside()), (was, []))
+
+    def test_folder_and_missing_file(self):
+        self.files_setup()
+        t, was = self.t, self.tree()
+        self.go("restore", f"{t}/sec/vpn/", "--yes")
+        self.assertEqual({k: v for k, v in self.tree().items() if "vpn" in k}, {"sec/vpn/key": "then", "sec/vpn/old": "then"})
+        self.assertIn("No service", self.go("restore", f"{t}/sec/gone", "--yes"))
+        self.assertEqual(self.tree()["sec/gone"], "then")
+        self.go("revert", f"{t}/sec/gone", "--yes")
+        self.go("revert", f"{t}/sec/vpn", "--yes")
+        self.assertEqual((self.tree(), self.aside()), (was, []))
+
+    def test_file_in_an_app(self):
+        self.files_setup()
+        t = self.t
+        self.go("restore", f"{t}/appdata/app/one", "--yes")
+        self.assertEqual((self.tree()["appdata/app/one"], self.db()), ("then", "live|run by 2.0"))   # App was stopped and started
+        self.go("clean", f"{t}/appdata/app/one", "--yes")
+        self.assertEqual(self.aside(), [])
+
+    def test_app_and_file_reverted_in_order(self):
+        self.files_setup()
+        f = f"{self.t}/appdata/app/one"
+        shutil.rmtree(f"{self.t}/backup2{self.t}/appdata/app/one", ignore_errors=True)
+        self.go("restore", "App", "version", "--yes")
+        self.go("restore", f, "--yes")
+        self.assertIn("First run: server-restore revert " + f, self.go("revert", "App", "--data-too", "--yes", code=1))
+        self.go("revert", "App", "--yes")   # only the version: the file has nothing to do with it
+        self.go("restore", "App", "version", "--yes")
+        self.go("restore", "App", "data", "--backup", "1111", "--yes")
+        self.assertIn("First run: server-restore revert App", self.go("revert", f, "--yes", code=1))
+        self.go("revert", "App", "data", "--yes")
+        self.go("revert", f, "--yes")
+        self.assertEqual(self.tree()["appdata/app/one"], "now")
+
+    def test_path_failed_or_killed(self):
+        self.files_setup()
+        was = self.tree()
+        for path, stop in (("sec/vpn", "vpn"), ("sec/app.env", "docker-App")):
+            for step in ("restic-r2 restore", f"systemctl stop {stop}", f"systemctl start {stop}"):
+                with self.subTest(path + " " + step):
+                    p = f"{self.t}/{path}"
+                    if os.path.exists(f"{self.t}/failed"):
+                        os.remove(f"{self.t}/failed")
+                    self.assertIn("as it was before", self.go("restore", p, "--yes", code=1, FAIL=step))
+                    self.assertEqual((self.tree(), self.aside()), (was, []))
+                    self.go("restore", p, "--yes", code=-9, KILL=step)
+                    self.assertIn("UNFINISHED", self.go("status"))
+                    if step != "restic-r2 restore":
+                        self.assertIn("isn't finished", self.go("restore", p, "--yes", code=1))
+                    self.go("revert", p, "--yes")
+                    self.assertEqual((self.tree(), self.aside()), (was, []))
+                    if "systemctl" in step:
+                        self.assertIn("systemctl start " + stop, self.commands()[-1])
+                        self.go("restore", p, "--yes")
+                        self.go("revert", p, "--yes", code=-9, KILL=step)
+                        self.go("revert", p, "--yes")
+                        self.assertEqual((self.tree(), self.aside()), (was, []))
+
+    def test_paths_it_refuses(self):
+        self.files_setup()
+        was, t = self.tree(), self.t
+        for p, why in ((t, "aside"), (f"{t}/appdata", "every app"), (f"{t}/appdata/app", "App data"), (f"{t}/aside/x", "aside"), ("/etc", "as a whole"),
+                       (f"{t}/sec/../sec2", "as a whole"), (f"{t}/sec/nope", "isn't in the backup of")):
+            self.assertIn(why, self.go("restore", p, "--yes", code=1), p)
+        self.assertIn("no version", self.go("restore", f"{t}/sec/app.env", "version", "--yes", code=1))
+        self.go("restore", f"{t}/sec/app.env", code=1, stdin="no\n")
+        self.go("unpin", f"{t}/sec/app.env", "--yes", code=1)
+        self.assertEqual((self.tree(), self.aside()), (was, []))
+
+    def test_path_list_files_and_menu(self):
+        self.files_setup()
+        t, was = self.t, self.tree()
+        self.assertIn(f"{t}/sec", self.go("list"))
+        out = self.go("list", f"{t}/sec/vpn")
+        self.assertIn("not in it", out)
+        self.assertIn(f"{t}/sec/vpn/key  (5 B", out)
+        self.go("files", f"{t}/sec/gone")
+        self.assertEqual(open(f"{t}/files/gone-{os.listdir(t + '/files')[0][5:]}/gone").read(), "then")
+        self.assertEqual(self.tree(), was)
+        self.go(stdin=f"4\n{t}/sec/app.env\n2\nyes\n")
+        self.assertEqual(self.tree()["sec/app.env"], "older")
 
     def write_state(self, s):
         json.dump(s, open(f"{self.t}/state", "w"))
@@ -308,7 +442,7 @@ if __name__ == "__main__":
         unittest.main(warnings="ignore")
     # Each test in its own process, a few at a time.
     names = [f"Restore.{n}" for n in unittest.TestLoader().getTestCaseNames(Restore)]
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as pool:
         done = list(pool.map(lambda n: subprocess.run([sys.executable, __file__, n], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True), names))
     for n, p in zip(names, done):
         print("ok   " if p.returncode == 0 else "FAIL ", n, "" if p.returncode == 0 else "\n" + p.stdout)

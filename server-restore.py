@@ -1,4 +1,4 @@
-"""server-restore: put one app back to an earlier backup and/or version, and undo that again.
+"""server-restore: put an app back to an earlier backup and/or version, or any file or folder in the backup, and undo that again.
 Usage: server-restore.py <config.json> [command]. See README.md; tests in test_server_restore.py.
 
 How a restore works (nothing is changed until everything needed is downloaded and built):
@@ -6,6 +6,7 @@ How a restore works (nothing is changed until everything needed is downloaded an
   2. stop the container, move its current folders to <aside>/<id>/before, move the fetched ones in place
   3. write the version in container-versions.json, switch to it, start the container, commit
 If a step fails, everything is put back. `revert` does the same backwards from <aside>/<id>.
+A file or folder given by its path (/...) goes the same way, but is copied instead of moved: it may be on another disk.
 """
 import argparse
 import datetime
@@ -198,13 +199,17 @@ def in_backup(app):
     return bool(folders(app)) and not any(f"{APPDATA}/{f}" in CFG["excludes"] for f in folders(app))
 
 
+def no_app(app):
+    return f"no app '{app}'. The apps: {', '.join(sorted(APPS))}. For a file or folder, give its whole path, from /"
+
+
 # --- checks before anything is changed
 
 def preflight(app, version_changes, args):
     if CFG["root"] and os.geteuid() != 0:
         raise Stop("run it as root")
-    if app not in APPS:
-        raise Stop(f"no app '{app}'. The apps: {', '.join(sorted(APPS))}")
+    if not is_path(app) and app not in APPS:
+        raise Stop(no_app(app))
     for unit in CFG["busy_units"]:
         if run("systemctl", "is-active", unit + ".service", check=False).stdout.strip() in ("active", "activating"):
             raise Stop(f"{unit} is running. Wait until it's done.")
@@ -292,6 +297,9 @@ def change(app, snapshot, target, pin, why, args):
     """Restore the data (if snapshot) and/or set the version (if target)."""
     if any(m["state"] != "done" for m in entries(app)):
         raise Stop(f"an earlier restore of {app} isn't finished. First run: server-restore revert {app}")
+    for m in entries():
+        if is_path(m["app"]) and m["state"] != "done" and overlap(places(m), [f"{APPDATA}/{f}" for f in folders(app)]):
+            raise Stop(f"an earlier restore of {m['app']} isn't finished. First run: server-restore revert {m['app']}")
     now = running(app)
     if not now:
         if target or not image_info(APPS[app]["image"]):
@@ -316,7 +324,7 @@ def change(app, snapshot, target, pin, why, args):
             for f in folders(app):
                 if not os.path.isdir(f"{d}/incoming/{f}") or not os.listdir(f"{d}/incoming/{f}"):
                     raise Stop(f"that backup has no data for {f}")
-                make_excluded(f, f"{d}/incoming/{f}")
+                make_excluded(f"{APPDATA}/{f}", f"{d}/incoming/{f}")
         if target:
             say(f"Fetching {target['version']} and building the configuration ...")
             run("docker", "pull", "-q", target["exact"])
@@ -372,11 +380,11 @@ def change(app, snapshot, target, pin, why, args):
     return m
 
 
-def make_excluded(folder, path):
+def make_excluded(live, path):
     """Folders the backup leaves out (caches, logs): empty ones, with the same owner as now."""
     for e in CFG["excludes"]:
-        if e.startswith(f"{APPDATA}/{folder}/") and os.path.isdir(e):
-            new, st = os.path.join(path, os.path.relpath(e, f"{APPDATA}/{folder}")), os.stat(e)
+        if e.startswith(live + "/") and os.path.isdir(e):
+            new, st = os.path.join(path, os.path.relpath(e, live)), os.stat(e)
             if not os.path.exists(new):
                 os.makedirs(new)
                 os.chown(new, st.st_uid, st.st_gid)
@@ -391,11 +399,240 @@ def report(app, ok_text):
     return 1
 
 
+# --- a file or folder, by its path
+
+def is_path(app):
+    return bool(app) and app.startswith("/")
+
+
+def inside(path, folder):
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+def overlap(a, b):
+    return any(inside(x, y) or inside(y, x) for x in a for y in b)
+
+
+def places(m):
+    """What a restore replaced."""
+    return [m["app"]] if is_path(m["app"]) else [f"{APPDATA}/{f}" for f in m["folders"]]
+
+
+def newer_overlapping(m, data):
+    """A later restore that touched the same files must be undone first."""
+    later = [x for x in entries() if data and x["id"] > m["id"] and x["app"] != m["app"] and (is_path(x["app"]) or is_path(m["app"]))]
+    for x in reversed(later):
+        if "data" in x["parts"] and overlap(places(m), places(x)):
+            raise Stop(f"{x['app']} was restored after that ({x['time']}), with some of the same files. First run: server-restore revert {x['app']}")
+
+
+def check_path(path, snap):
+    """Only what a backup holds completely. Restoring /var/lib, say, would remove what the backup leaves out."""
+    if inside(path, ASIDE) or inside(ASIDE, path):
+        raise Stop(f"{ASIDE} is where this tool keeps what it replaced")
+    if path == APPDATA:
+        raise Stop("that's every app at once. Restore one app: server-restore restore <app>")
+    for a in APPS:
+        if in_backup(a) and path in [f"{APPDATA}/{f}" for f in folders(a)]:
+            raise Stop(f"that's all of {a}'s data. Use its name: server-restore restore {a} data")
+    if not any(inside(path, p) for p in snap["paths"]):
+        raise Stop(f"{path} isn't in the backup as a whole. In it: {', '.join(sorted(snap['paths']))}")
+
+
+def nodes(snap, path):
+    """What the backup has at that path: [itself, what's directly in it], or [] if it isn't there."""
+    p = run("restic-r2", "ls", "--json", snap["id"], path)
+    found = [x for x in map(json.loads, p.splitlines()) if x.get("path") and inside(x["path"], path)]
+    return sorted(found, key=lambda x: x["path"]) if any(x["path"] == path for x in found) else []
+
+
+def size(n):
+    for unit_ in ("B", "KB", "MB"):
+        if n < 1000:
+            break
+        n /= 1000
+    else:
+        unit_ = "GB"
+    return f"{n:.0f} B" if unit_ == "B" else f"{n:.1f} {unit_}"
+
+
+def describe(node):
+    if not node:
+        return "not in it"
+    return f"{'folder' if node['type'] == 'dir' else size(node.get('size', 0))}, changed {node['mtime'][:16].replace('T', ' ')}"
+
+
+def path_rows(path):
+    """[(backup, line)], newest first: what each backup has there."""
+    all_ = snapshots()
+    with ThreadPoolExecutor(6) as pool:
+        found = list(pool.map(lambda s: (nodes(s, path) or [None])[0], all_))
+    return [(s, f"{s['when']:%F %H:%M %a}  {describe(n)}") for s, n in zip(all_, found)]
+
+
+def units_for(path):
+    """The services that must stand still while it's replaced, and start again to read it."""
+    out = [unit(a) for a in sorted(APPS) if any(inside(path, f"{APPDATA}/{f}") for f in folders(a))]
+    out += [u for p, units in sorted(CFG.get("units", {}).items()) if inside(path, p) for u in units]
+    return [u for u in dict.fromkeys(out) if run("systemctl", "is-active", u, check=False).stdout.strip() in ("active", "activating")]
+
+
+def delete(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.remove(path)
+
+
+def replace(src, path):
+    """A copy of src in path's place (src None: nothing there). Can be repeated if it was interrupted, as src stays."""
+    folder, name = os.path.split(path)
+    new, old = (f"{folder}/.{name}.server-restore-{x}" for x in ("new", "old"))
+    delete(new)
+    if src:
+        run("cp", "-a", "-T", src, new)
+    if os.path.lexists(path):
+        if src and not os.path.isdir(src) and not os.path.isdir(path):
+            os.replace(new, path)
+            return
+        delete(old)
+        os.rename(path, old)
+    if src:
+        os.rename(new, path)
+    delete(old)
+
+
+def put_back_path(m):
+    before = os.path.join(ASIDE, m["id"], "before")
+    if os.path.isdir(before):  # complete, or it wouldn't have this name. Without it, nothing was replaced yet
+        src = os.path.join(before, os.path.basename(m["app"]))
+        replace(src if os.path.lexists(src) else None, m["app"])
+
+
+def fetch_path(snap, path, to):
+    folder, name = os.path.split(path)
+    pattern = re.sub(r"([\\*?\[])", r"\\\1", name)
+    run("restic-r2", "restore", f"{snap['id']}:{folder}", "--target", to, "--verify", "--include", "/" + pattern)
+    if not os.path.lexists(f"{to}/{name}"):
+        raise Stop(f"{path} didn't come out of the backup")
+    return f"{to}/{name}"
+
+
+def start_units(units):
+    for u in units:
+        run("systemctl", "start", u)
+
+
+def report_path(units, text):
+    bad = [u for u in units if not (healthy(u[7:-8]) if u[7:-8] in APPS and u == unit(u[7:-8])
+                                    else run("systemctl", "is-active", u, check=False).stdout.strip() == "active")]
+    if bad:
+        say(f"\nWARNING: not running properly: {', '.join(bad)}. {text}\nLog: journalctl -u {bad[0]} -n 50")
+        return 1
+    say(f"\nOK. {text}")
+    if not units:
+        say("No service was restarted. If one uses it, restart that one yourself.")
+    return 0
+
+
+def restore_path(args):
+    path = args.app = os.path.normpath(args.app)
+    if args.image or args.what not in (None, "data"):
+        raise Stop("a file or folder has no version")
+    preflight(path, False, args)
+    snap = pick_snapshot(args.backup)
+    check_path(path, snap)
+    found = nodes(snap, path)
+    if not found:
+        raise Stop(f"{path} isn't in the backup of {snap['when']:%F %H:%M}. Which ones have it: server-restore list {path}")
+    if not os.path.isdir(os.path.dirname(path)):
+        raise Stop(f"{os.path.dirname(path)} doesn't exist. Restore that folder instead")
+    for m in entries():
+        if m["state"] != "done" and overlap([path], places(m)):
+            raise Stop(f"an earlier restore of {m['app']} isn't finished. First run: server-restore revert {m['app']}")
+    units, existed = units_for(path), os.path.lexists(path)
+    say(f"\nRestore {path}:")
+    say(f"  from      the backup of {snap['when']:%A %F %H:%M} ({describe(found[0])})")
+    say("  now       " + ("what's there is set aside, not deleted" + (". Anything newer in the folder goes away" if found[0]["type"] == "dir" else "") if existed else "there's nothing there"))
+    say(f"  restarts  {', '.join(units) or 'nothing'}")
+    say(f"  undo      server-restore revert {path}")
+    confirm(args)
+    id_ = f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{re.sub(r'[^A-Za-z0-9.-]+', '_', path.strip('/'))[-60:]}"
+    while os.path.exists(os.path.join(ASIDE, id_)):
+        id_ += "-2"
+    d = os.path.join(ASIDE, id_)
+    m = {"id": id_, "app": path, "parts": ["data"], "time": f"{datetime.datetime.now():%F %H:%M}", "why": f"restored from the backup of {snap['when']:%F}",
+         "state": "preparing", "folders": [], "units": units}
+    os.makedirs(d, mode=0o700)
+    save(m)
+    try:
+        say("Fetching it from the backup ...")
+        new = fetch_path(snap, path, f"{d}/incoming")
+        if os.path.isdir(new) and not os.path.islink(new):
+            make_excluded(path, new)
+        critical()
+        m["state"] = "applying"
+        save(m)
+        for u in units:
+            run("systemctl", "stop", u)
+        os.makedirs(f"{d}/copying")
+        if os.path.lexists(path):
+            run("cp", "-a", path, f"{d}/copying/")
+        os.rename(f"{d}/copying", f"{d}/before")
+        replace(new, path)
+        start_units(units)
+    except BaseException as e:
+        critical()
+        say("FAILED, putting everything back ...")
+        try:
+            if m["state"] == "applying":
+                put_back_path(m)
+                start_units(units)
+            shutil.rmtree(d)
+        except BaseException as e2:
+            raise Stop(f"{e}\n\nPUTTING IT BACK ALSO FAILED: {e2}\nWhat was there is in {d}/before. Try: server-restore revert {path}")
+        raise Stop(f"{e if str(e) else 'interrupted'}\n\n{path} is as it was before.")
+    shutil.rmtree(f"{d}/incoming", ignore_errors=True)
+    m["state"] = "done"
+    save(m)
+    return report_path(units, f"To undo: server-restore revert {path}")
+
+
+def revert_path(m, args):
+    path, d = m["app"], os.path.join(ASIDE, m["id"])
+    if m["state"] == "done":
+        newer_overlapping(m, True)
+        if not os.path.isdir(f"{d}/before"):
+            raise Stop("what was there before that restore isn't set aside any more")
+        m["units"] = units_for(path)
+    preflight(path, False, args)
+    had = not os.path.isdir(f"{d}/before") or bool(os.listdir(f"{d}/before"))
+    say(f"\nRevert {path} to how it was before {m['time']} ({m['why']}):")
+    say("  " + ("what was set aside then comes back. What's there now is deleted, with every change since." if had
+                else "there was nothing there then, so what's there now is deleted."))
+    say(f"  restarts  {', '.join(m['units']) or 'nothing'}")
+    confirm(args)
+    critical()
+    m["state"] = "reverting"
+    save(m)
+    try:
+        for u in m["units"]:
+            run("systemctl", "stop", u)
+        put_back_path(m)
+        start_units(m["units"])
+    except (Stop, OSError) as e:
+        raise Stop(f"{e}\n\nThe revert stopped halfway. What was set aside is still in {d}. Fix the problem and run it again: server-restore revert {path}")
+    shutil.rmtree(d)
+    return report_path(m["units"], f"{path} is as it was before {m['time']}.")
+
+
 # --- commands
 
 def cmd_restore(args):
     if not args.app:
         return interactive(args)
+    if is_path(args.app):
+        return restore_path(args)
     app = args.app
     preflight(app, False, args)
     now, snap, target, pin = running(app), None, None, None
@@ -452,18 +689,22 @@ def cmd_restore(args):
 
 
 def cmd_revert(args):
-    """Undo the app's last restore, or only its data or its version."""
+    """Undo the last restore of the app or path, or only the app's data or its version."""
+    if is_path(args.app):
+        args.app = os.path.normpath(args.app)
     left = [m for m in entries(args.app) if not args.what or m["state"] != "done" or args.what in m["parts"]]
     if not left:
         raise Stop("nothing to revert" + (f" for {args.app}" if args.app else "") + (f" ({args.what})" if args.what else ""))
     m = left[-1]
     app, d = m["app"], os.path.join(ASIDE, m["id"])
     if m["state"] == "preparing":  # interrupted before anything was touched, except perhaps the version file
-        if pins().get(app) != m["pin_before"]:
+        if not is_path(app) and pins().get(app) != m["pin_before"]:
             write_pin(app, m["pin_before"])
         shutil.rmtree(d)
         say(f"The restore of {app} at {m['time']} was interrupted before it changed anything. Cleaned up.")
         return 0
+    if is_path(app):
+        return revert_path(m, args)
     unfinished = m["state"] != "done"
     if m["state"] == "reverting":     # go on with what was asked for then
         parts, data = m["reverting"]["parts"], m["reverting"]["data"]
@@ -473,6 +714,8 @@ def cmd_revert(args):
         parts = [args.what] if args.what else m["parts"]
         data = "data" in parts or args.data_too
     data = data and bool(m["folders"])
+    if not unfinished:
+        newer_overlapping(m, data)
     version = "version" in parts
     rest = [p for p in m["parts"] if p not in parts]
     if data and not unfinished and not os.path.isdir(f"{d}/before"):
@@ -565,8 +808,18 @@ def cmd_unpin(args):
 
 
 def cmd_files(args):
-    """A copy of the app's folders from a backup, next to the live ones. Changes nothing."""
+    """A copy of the app's folders, or of a file or folder, from a backup, next to the live ones. Changes nothing."""
     preflight(args.app, False, args)
+    if is_path(args.app):
+        path, s = os.path.normpath(args.app), pick_snapshot(args.backup)
+        if not nodes(s, path):
+            raise Stop(f"{path} isn't in the backup of {s['when']:%F %H:%M}. Which ones have it: server-restore list {path}")
+        to = f"{FILES}/{os.path.basename(path).lstrip('.') or 'all'}-{s['when']:%F-%H%M}"
+        if os.path.exists(to):
+            raise Stop(f"{to} already exists")
+        fetch_path(s, path, to)
+        say(f"{path} of {s['when']:%F %H:%M} is in {to}. The one in use isn't changed. Delete the folder when you're done.")
+        return 0
     if not in_backup(args.app):
         raise Stop(f"{args.app}'s data isn't in the backup")
     s = pick_snapshot(args.backup)
@@ -578,13 +831,34 @@ def cmd_files(args):
     return 0
 
 
+def list_path(path, args):
+    rows = path_rows(path)
+    say(f"{path} in the backups:")
+    for s, line in rows:
+        say(f"  {s['id'][:8]}  {line}")
+    s = pick_snapshot(args.backup)
+    inner = nodes(s, path)[1:]
+    if inner:
+        say(f"\nIn it, in the backup of {s['when']:%F %H:%M}:")
+        for n in inner:
+            say(f"  {n['path'] + ('/' if n['type'] == 'dir' else '')}  ({describe(n)})")
+    return 0
+
+
 def cmd_list(args):
+    if is_path(args.app):
+        return list_path(os.path.normpath(args.app), args)
     if args.app and args.app not in APPS:
-        raise Stop(f"no app '{args.app}'. The apps: {', '.join(sorted(APPS))}")
+        raise Stop(no_app(args.app))
     if not args.app:
         say("Backups (with an app's name, also the version it ran then):")
-        for s in snapshots():
+        all_ = snapshots()
+        for s in all_:
             say(f"  {s['when']:%F %H:%M %a}  {s['id'][:8]}")
+        if all_:
+            say("\nIn the newest (list <path> looks inside):")
+            for p in sorted(all_[0]["paths"]):
+                say(f"  {p}")
     else:
         now = running(args.app)
         say(f"{args.app} runs now: {label(now)}" if now else f"{args.app} isn't running")
@@ -617,7 +891,9 @@ def cmd_status(args):
 
 
 def cmd_clean(args):
-    """Delete the set-aside data of an app's restores. After this they can't be reverted."""
+    """Delete what was set aside for an app or path. After this its restores can't be reverted."""
+    if is_path(args.app):
+        args.app = os.path.normpath(args.app)
     preflight(args.app, False, args)
     left = entries(args.app)
     if not left:
@@ -659,7 +935,17 @@ def ask_what(app):
 
 
 def interactive(args):
-    args.app = choose("Which app?", [(a + ("" if in_backup(a) else "  (only the version, no data in the backup)"), a) for a in sorted(APPS)])
+    args.app = choose("What to restore?", [(a + ("" if in_backup(a) else "  (only the version, no data in the backup)"), a) for a in sorted(APPS)]
+                      + [("something else: a file or folder, by its path", None)])
+    if not args.app:
+        say("\nIn the backup:")
+        for p in sorted(snapshots()[0]["paths"]):
+            say(f"  {p}")
+        args.app = os.path.normpath(ask("Path: "))
+        if not is_path(args.app):
+            raise Stop("give the whole path, from /")
+        args.backup = choose("Which backup?", [(line, s["id"]) for s, line in path_rows(args.app)], 1)
+        return restore_path(args)
     if entries(args.app):
         say(f"\n{args.app} was restored {entries(args.app)[-1]['time']}. To undo that instead: Ctrl-C, then server-restore revert {args.app}")
     now = running(args.app)
@@ -671,7 +957,7 @@ def interactive(args):
 
 
 def main():
-    p = argparse.ArgumentParser(prog="server-restore", description="Put an app back to an earlier backup and version, and undo it. "
+    p = argparse.ArgumentParser(prog="server-restore", description="Put an app back to an earlier backup and version, or a file or folder back to an earlier backup, and undo it. "
                                 "Without a command: asks what to restore.")
     sub = p.add_subparsers(dest="cmd")
 
@@ -679,24 +965,25 @@ def main():
         c = sub.add_parser(name, help=help_, description=help_)
         c.set_defaults(func=func)
         if app:
-            c.add_argument("app", nargs=None if app == "needed" else "?")
+            c.add_argument("app", nargs=None if app == "needed" else "?", help="an app's name" + ("" if name == "unpin" else ", or a path"))
         c.add_argument("--yes", action="store_true", help="don't ask")
         c.add_argument("--apply-all", action="store_true", help="with --yes: go on although the configuration has unapplied changes")
         return c
 
-    r = add("restore", cmd_restore, "restore an app (without an app: asks)", "optional")
+    r = add("restore", cmd_restore, "restore an app, or a file or folder by its path (without one: asks)", "optional")
     r.add_argument("what", nargs="?", choices=["data", "version", "both"], help="the rest stays as it is. Without it: asks")
     r.add_argument("--backup", default="latest", help="a date (2027-01-03), an id, or latest (default)")
     r.add_argument("--image", help="with version: this exact image (name@sha256:...) instead of the one from a backup")
-    v = add("revert", cmd_revert, "undo the last restore of an app", "optional")
+    v = add("revert", cmd_revert, "undo the last restore of an app or path", "optional")
     v.add_argument("what", nargs="?", choices=["data", "version"], help="only undo this half. Without it: what the restore changed")
     v.add_argument("--data-too", action="store_true", help="after a version change: also go back to the data from before it")
     add("unpin", cmd_unpin, "let an app that's held at a version update again", "needed")
     add("status", cmd_status, "apps held at a version, and restores that can be reverted")
-    add("list", cmd_list, "the backups, and an app's version changes", "optional")
-    f = add("files", cmd_files, "copy an app's data from a backup to a separate folder", "needed")
+    li = add("list", cmd_list, "the backups, and an app's version changes or what they have at a path", "optional")
+    li.add_argument("--backup", default="latest", help="with a folder's path: show what's in it in this backup")
+    f = add("files", cmd_files, "copy an app's data, or a file or folder, from a backup to a separate folder", "needed")
     f.add_argument("--backup", default="latest", help="a date, an id, or latest (default)")
-    add("clean", cmd_clean, "delete what was set aside for an app", "needed")
+    add("clean", cmd_clean, "delete what was set aside for an app or path", "needed")
     add("versions", cmd_versions, "what every container runs, as JSON (for the backup)")
     args = p.parse_args(sys.argv[2:] or ["restore"])
     if not args.cmd:
