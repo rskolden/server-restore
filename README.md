@@ -1,6 +1,6 @@
-# docker-backup
+# server-restore
 
-`docker-backup` puts **one Docker app** back to an earlier [restic](https://restic.net) backup: its data, the exact image version it ran then, or both. If that didn't help, `docker-backup revert` undoes it, and the app is back as it was.
+`server-restore` puts **one Docker app** back to an earlier [restic](https://restic.net) backup: its data, the exact image version it ran then, or both. If that didn't help, `server-restore revert` undoes it, and the app is back as it was.
 
 It's made for a NixOS server whose containers are declared with `virtualisation.oci-containers` (Docker, one systemd service `docker-<Name>` each). One Python file, standard library only.
 
@@ -18,7 +18,7 @@ Each is restored and undone on its own: changing one leaves the other alone.
 
 As root on the server:
 
-1. **Look first:** `docker-backup list PeaNUT` shows what the app runs now, and every backup with the version it ran then. The last backup before each update is marked:
+1. **Look first:** `server-restore list PeaNUT` shows what the app runs now, and every backup with the version it ran then. The last backup before each update is marked:
 
    ```
    PeaNUT runs now: 5.23.0 (9c1b22d0)
@@ -30,31 +30,31 @@ As root on the server:
    ```
 
    An image that doesn't state a version shows when it was built. The code in brackets tells two builds apart.
-2. **Restore:** `docker-backup`. It asks for the app, the backup (with the same marks) and what to restore, shows what will happen, and changes nothing until you type `yes`.
+2. **Restore:** `server-restore`. It asks for the app, the backup (with the same marks) and what to restore, shows what will happen, and changes nothing until you type `yes`.
 3. **Did it help?**
-   - **Yes:** the app stays on the old version and isn't updated. When a fixed version is out: `docker-backup unpin PeaNUT`.
-   - **No, the old version doesn't start or complains about its data:** `docker-backup revert PeaNUT`, then restore `both`.
-   - **No, the update wasn't the problem:** `docker-backup revert PeaNUT`.
-4. **When all is well:** `docker-backup clean PeaNUT` deletes the data that was set aside. After that, the restore can't be reverted.
+   - **Yes:** the app stays on the old version and isn't updated. When a fixed version is out: `server-restore unpin PeaNUT`.
+   - **No, the old version doesn't start or complains about its data:** `server-restore revert PeaNUT`, then restore `both`.
+   - **No, the update wasn't the problem:** `server-restore revert PeaNUT`.
+4. **When all is well:** `server-restore clean PeaNUT` deletes the data that was set aside. After that, the restore can't be reverted.
 
 ## Commands
 
 | Command | What |
 |---|---|
-| `docker-backup` | asks what to restore |
-| `docker-backup restore <app> version --backup 2027-01-03` | only the version, from that day's backup. Without `--backup`: the latest |
-| `docker-backup restore <app> data --backup 2027-01-03` | only the data |
-| `docker-backup restore <app> both --backup 2027-01-03` | both |
-| `docker-backup restore <app> version --image <name@sha256:...>` | this exact version, such as a `from` line in `list` |
-| `docker-backup revert [app]` | undo the last restore |
-| `docker-backup revert <app> data` or `version` | undo only that half |
-| `docker-backup revert <app> --data-too` | after a version change: also go back to the data from before it |
-| `docker-backup unpin <app>` | update again: takes the newest version now. Can be reverted |
-| `docker-backup status` | apps held at a version, and restores that can be reverted |
-| `docker-backup list [app]` | the backups, what the app ran in each, and its version changes |
-| `docker-backup files <app> --backup 2027-01-03` | copies the data to a separate folder and changes nothing else: for fetching a single file |
-| `docker-backup clean <app>` | deletes what was set aside |
-| `docker-backup versions` | what every container runs, as JSON, for the backup |
+| `server-restore` | asks what to restore |
+| `server-restore restore <app> version --backup 2027-01-03` | only the version, from that day's backup. Without `--backup`: the latest |
+| `server-restore restore <app> data --backup 2027-01-03` | only the data |
+| `server-restore restore <app> both --backup 2027-01-03` | both |
+| `server-restore restore <app> version --image <name@sha256:...>` | this exact version, such as a `from` line in `list` |
+| `server-restore revert [app]` | undo the last restore |
+| `server-restore revert <app> data` or `version` | undo only that half |
+| `server-restore revert <app> --data-too` | after a version change: also go back to the data from before it |
+| `server-restore unpin <app>` | update again: takes the newest version now. Can be reverted |
+| `server-restore status` | apps held at a version, and restores that can be reverted |
+| `server-restore list [app]` | the backups, what the app ran in each, and its version changes |
+| `server-restore files <app> --backup 2027-01-03` | copies the data to a separate folder and changes nothing else: for fetching a single file |
+| `server-restore clean <app>` | deletes what was set aside |
+| `server-restore versions` | what every container runs, as JSON, for the backup |
 
 `--yes` skips the question. The app names are the containers' names, with capitals.
 
@@ -65,7 +65,7 @@ As root on the server:
 | **`data`** | The current folder is moved aside, not deleted, and the backup's folder takes its place. What was saved after that backup is gone from the app, but still in the folder set aside. | The folder set aside comes back. **The restored one is deleted, with everything saved since the restore.** |
 | **`version`** | The app gets the exact version that ran at the time of the backup. The data stays (a copy is set aside). | The version from before the restore, often `:latest`: the same image as then, not a newer one. **The data stays as it is now**, unless you add `--data-too`. |
 
-- **If a step fails,** everything is put back by itself. After a power cut in the middle, `status` says `UNFINISHED`: run `docker-backup revert <app>`.
+- **If a step fails,** everything is put back by itself. After a power cut in the middle, `status` says `UNFINISHED`: run `server-restore revert <app>`.
 - **Restored more than once?** Each `revert` undoes one restore, the newest first. `revert <app> data` undoes the newest one that changed the data.
 - **Old versions are downloaded again** from where they came from. If the maker has deleted one, the restore stops before changing anything.
 - **The containers' env files** aren't touched.
@@ -81,7 +81,7 @@ As root on the server:
 ## What it needs
 
 - `docker` (with the containerd image store, where an image's id is its registry digest), `systemctl`, `nix`, `git`, `du` and `cp` in `PATH`.
-- **`restic-r2`**: restic with the repository and password already set. Backups have the tag `nightly` and hold the whole appdata folder, plus the output of `docker-backup versions` as a file, written just before each backup. Without that file only the data can be restored.
+- **`restic-r2`**: restic with the repository and password already set. Backups have the tag `nightly` and hold the whole appdata folder, plus the output of `server-restore versions` as a file, written just before each backup. Without that file only the data can be restored.
 - **`server-rebuild build|switch`**: builds or applies the NixOS configuration.
 - The NixOS configuration must read `container-versions.json` (`{"<Name>": "<name@sha256:...>"}`) and let it win over the container's `image`:
 
@@ -96,7 +96,7 @@ As root on the server:
 
 ## Settings
 
-A JSON file, given as the first argument: `python3 docker-backup.py config.json <command>`.
+A JSON file, given as the first argument: `python3 server-restore.py config.json <command>`.
 
 | Key | What |
 |---|---|
@@ -129,7 +129,7 @@ For the version, put the exact image in `container-versions.json`, such as `{ "G
 ## Tests
 
 ```
-python3 test_docker_backup.py
+python3 test_server_restore.py
 ```
 
 With fake `docker`, `restic-r2`, `systemctl` and `server-rebuild` in a temporary folder: every command, a failure and a power cut at the main steps, repeated restores, and a `:latest` that moved in between.

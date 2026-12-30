@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests of docker-backup.py with fake docker, restic, systemd and server-rebuild, in a temporary folder.
-Touches nothing else on the computer. Run: python3 test_docker_backup.py (needs git)"""
+"""Tests of server-restore.py with fake docker, restic, systemd and server-rebuild, in a temporary folder.
+Touches nothing else on the computer. Run: python3 test_server_restore.py (needs git)"""
 import json
 import os
 import shutil
@@ -96,7 +96,7 @@ class Restore(unittest.TestCase):
         return json.load(open(f"{self.t}/state"))
 
     def go(self, *args, code=0, stdin="", **env):
-        p = subprocess.run([sys.executable, "-I", f"{HERE}/docker-backup.py", f"{self.t}/cfg", *args], input=stdin,
+        p = subprocess.run([sys.executable, "-I", f"{HERE}/server-restore.py", f"{self.t}/cfg", *args], input=stdin,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**self.env, **env})
         self.assertEqual(p.returncode, code, p.stdout)
         return p.stdout
@@ -195,7 +195,7 @@ class Restore(unittest.TestCase):
             self.assertIn("1.0 (aaaaaaaa)", newest)
             self.assertIn("<- last before the change to 2.0 (bbbbbbbb)", newest)
             self.assertIn("version not recorded", older)
-            self.assertIn("  docker-backup restore App version --backup 22222222   (or: data, both)", lines)
+            self.assertIn("  server-restore restore App version --backup 22222222   (or: data, both)", lines)
         self.assertEqual(open(f"{self.t}/log").read().count("dump " + "2" * 64), 1)
         self.go("restore", "App", "both", "--backup", "22222222", "--yes")
         self.assertEqual(self.runs()["id"], OLD)
