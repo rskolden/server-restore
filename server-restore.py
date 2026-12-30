@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 CFG = json.load(open(sys.argv[1]))
 APPS, APPDATA, ASIDE = CFG["apps"], CFG["appdata"], CFG["aside"]
@@ -127,10 +128,45 @@ def pick_snapshot(wanted):
 
 
 def version_in(snapshot, app):
+    """What the app ran when that backup was made, or None if the backup doesn't say."""
+    cached = os.path.join(CFG["cache"], snapshot["id"] + ".json")  # a backup never changes
+    try:
+        return json.load(open(cached)).get(app)
+    except (OSError, ValueError):
+        pass
     p = run("restic-r2", "dump", snapshot["id"], VERSIONS_IN_BACKUP, check=False)
     if p.returncode:
         return None  # the backup was made without the list
-    return json.loads(p.stdout).get(app)
+    found = json.loads(p.stdout)
+    try:
+        os.makedirs(CFG["cache"], exist_ok=True)
+        with open(cached + ".new", "w") as f:
+            json.dump(found, f)
+        os.replace(cached + ".new", cached)
+    except OSError:
+        pass  # only slower next time
+    return found.get(app)
+
+
+def label(v):
+    return f"{v['version']} ({v['exact'].split('sha256:')[-1][:8]})" if v else "version not recorded"
+
+
+def backups_of(app, now):
+    """[(backup, version then, the version it changed to after this backup or None)], newest first."""
+    all_ = snapshots()
+    with ThreadPoolExecutor(6) as pool:
+        versions = list(pool.map(lambda s: version_in(s, app), all_))
+    out, later = [], now
+    for s, v in zip(all_, versions):
+        out.append((s, v, later if v and later and v["exact"] != later["exact"] else None))
+        later = v or later
+    return out
+
+
+def backup_lines(rows):
+    width = max([len(label(v)) for _, v, _ in rows] or [0])
+    return [f"{s['when']:%F %H:%M %a}  {label(v):{width}}" + (f"  <- last before the change to {label(to)}" if to else "") for s, v, to in rows]
 
 
 def entries(app=None):
@@ -381,6 +417,7 @@ def cmd_restore(args):
                     raise Stop("that backup doesn't say which version ran. Use --image, see: server-restore list " + app)
                 say("NOTE: that backup doesn't say which version ran, so the version isn't changed.")
     if target and now and target["exact"] == now["exact"]:
+        say(f"NOTE: {app} ran the same version then as now. The backups from before an update: server-restore list {app}")
         target = None
         if not want_data:
             raise Stop(f"{app} already runs that version")
@@ -510,12 +547,21 @@ def cmd_files(args):
 def cmd_list(args):
     if args.app and args.app not in APPS:
         raise Stop(f"no app '{args.app}'. The apps: {', '.join(sorted(APPS))}")
-    say("Backups:")
-    for s in snapshots():
-        say(f"  {s['when']:%F %H:%M %a}  {s['id'][:8]}")
-    if args.app:
+    if not args.app:
+        say("Backups (with an app's name, also the version it ran then):")
+        for s in snapshots():
+            say(f"  {s['when']:%F %H:%M %a}  {s['id'][:8]}")
+    else:
         now = running(args.app)
-        say(f"\n{args.app} runs {now['version']}  {now['exact']}" if now else f"\n{args.app} isn't running")
+        say(f"{args.app} runs now: {label(now)}" if now else f"{args.app} isn't running")
+        rows = backups_of(args.app, now)
+        say("\nBackups, and what it ran then:")
+        for (s, _, _), line in zip(rows, backup_lines(rows)):
+            say(f"  {s['id'][:8]}  {line}")
+        for s, v, to in rows:
+            if to and in_backup(args.app):
+                say(f"\nTo go back to before the latest version change ({label(v)}):\n  server-restore restore {args.app} --backup {s['id'][:8]}")
+                break
         say("\nVersion changes:")
         text = open(HISTORY).read() if os.path.exists(HISTORY) else ""
         found = [b for b in re.split(r"(?m)^(?=\d{4}-)", text) if re.match(r"\S+ \S+  " + re.escape(args.app) + r" ", b)]
@@ -574,8 +620,11 @@ def interactive(args):
     args.app = choose("Which app?", [(a + ("" if in_backup(a) else "  (only the version, no data in the backup)"), a) for a in sorted(APPS)])
     if entries(args.app):
         say(f"\n{args.app} was restored {entries(args.app)[-1]['time']}. To undo that instead: Ctrl-C, then server-restore revert {args.app}")
-    args.backup = choose("Which backup? (for a broken update: the last one before it)",
-                         [(f"{s['when']:%A %F %H:%M}", s["id"]) for s in snapshots()], 1)
+    now = running(args.app)
+    rows = backups_of(args.app, now)
+    say(f"\n{args.app} runs now: {label(now)}" if now else f"\n{args.app} isn't running")
+    args.backup = choose("Which backup? (did an update break it? Then the one marked with the change)",
+                         [(line, s["id"]) for (s, _, _), line in zip(rows, backup_lines(rows))], 1)
     if in_backup(args.app):
         what = choose("What?", [("the data and the version it had then", ""), ("only the data", "data_only"), ("only the version", "version_only")], 1)
         if what:

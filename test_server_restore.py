@@ -86,7 +86,7 @@ class Restore(unittest.TestCase):
                             "Big": {"image": normal["Big"], "folders": ["big"]}},
                    "appdata": f"{t}/appdata", "repo": f"{t}/repo", "aside": f"{t}/aside", "files": f"{t}/files", "history": f"{t}/history",
                    "versions": "/v.json", "excludes": [f"{t}/appdata/big", f"{t}/appdata/app/cache"], "git": ["git"], "root": False,
-                   "system": "flake", "busy_units": ["server-backup", "container-update"],
+                   "system": "flake", "cache": f"{t}/cache", "busy_units": ["server-backup", "container-update"],
                    "health_seconds": 2, "steady_seconds": 0, "test": True}, open(f"{t}/cfg", "w"))
 
     def write_state(self, s):
@@ -149,6 +149,19 @@ class Restore(unittest.TestCase):
     def test_old_backup_without_versions(self):
         self.assertIn("isn't changed", self.go("restore", "App", "--backup", "1111", "--yes"))
         self.assertEqual(self.pins(), {})
+
+    def test_list_shows_which_backup_is_from_before_the_update(self):
+        for _ in range(2):  # the second time from the cache
+            lines = self.go("list", "App").splitlines()
+            newest, older = [x for x in lines if x.startswith(("  2222", "  1111"))]
+            self.assertIn("1.0 (aaaaaaaa)", newest)
+            self.assertIn("<- last before the change to 2.0 (bbbbbbbb)", newest)
+            self.assertIn("version not recorded", older)
+            self.assertIn("  server-restore restore App --backup 22222222", lines)
+        self.assertEqual(open(f"{self.t}/log").read().count("dump " + "2" * 64), 1)
+        self.go("restore", "App", "--backup", "22222222", "--yes")
+        self.assertEqual(self.runs()["id"], OLD)
+        self.assertIn("same version", self.go("restore", "App", "--yes"))
 
     def test_app_without_data(self):
         self.assertIn("isn't in the backup", self.go("restore", "Nodata", "--yes", code=1))
@@ -238,7 +251,7 @@ class Restore(unittest.TestCase):
         self.assertEqual(self.aside(), [])
 
     def test_menu(self):
-        self.go(stdin="1\n\n\nyes\n")   # App, the newest backup, data and version
+        self.assertIn("<- last before the change to 2.0", self.go(stdin="1\n\n\nyes\n"))   # App, the newest backup, data and version
         self.assertEqual(self.db(), "backup 2|run by 1.0")
 
     def test_files_and_clean(self):

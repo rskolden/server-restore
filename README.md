@@ -11,7 +11,7 @@ server-restore restore <app> --image <name@sha256:...>    keep the data, use thi
 server-restore revert [app]                      undo the last restore
 server-restore unpin <app>                       let it update again
 server-restore status                            apps held at a version, restores that can be reverted
-server-restore list [app]                        backups, and the app's version changes
+server-restore list [app]                        the backups and what the app ran in each, and its version changes
 server-restore files <app> [--backup ...]        copy the data from a backup to a separate folder
 server-restore clean <app>                       delete what was set aside
 server-restore versions                          what every container runs, as JSON
@@ -56,6 +56,7 @@ A JSON file, given as the first argument: `python3 server-restore.py config.json
 | `git` | the git command, as a list (for example through `runuser`, if the repository belongs to another user) |
 | `history` | text file with every version change |
 | `versions` | where the output of `versions` is in the backups |
+| `cache` | folder for what the backups say about versions, so `list` is quick |
 | `excludes` | folders in appdata that aren't in the backups. An app whose whole folder is listed is never restored from one |
 | `busy_units` | systemd services (with timers) it must not run together with |
 | `root` | `true`: refuse to run as another user |
@@ -68,3 +69,7 @@ python3 test_server_restore.py
 ```
 
 With fake `docker`, `restic-r2`, `systemctl` and `server-rebuild` in a temporary folder: every command, a failure and a power cut at the main steps, repeated restores, and a `:latest` that moved in between.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
